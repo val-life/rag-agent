@@ -1,0 +1,139 @@
+"""
+Public entry point for the RAG agent.
+
+Usage (standalone):
+    import asyncio
+    from rag_agent.agent import rag_query
+
+    result = asyncio.run(rag_query("What is the main finding of the 2019 report?"))
+    print(result.answer)
+    for s in result.sources:
+        print(f"  [{s.doc_id}] {s.section_path}")
+
+Usage (as a LangChain Tool):
+    from rag_agent.agent import as_tool
+    tool = as_tool()
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from rag_agent.graph import build_graph
+from rag_agent.models import RAGResult, Source
+
+logger = logging.getLogger(__name__)
+
+_compiled_graph = None
+_schema_dir: Path = Path(".")
+
+
+def configure(schema_dir: str | Path = ".") -> None:
+    """
+    Call this once at startup to set the schema directory and pre-compile the graph.
+    If not called, defaults are used on first ``rag_query`` call.
+    """
+    global _compiled_graph, _schema_dir
+    _schema_dir = Path(schema_dir)
+    _compiled_graph = build_graph(schema_dir=_schema_dir)
+    logger.info("RAG agent configured with schema_dir=%s", _schema_dir)
+
+
+def _get_graph():
+    global _compiled_graph
+    if _compiled_graph is None:
+        _compiled_graph = build_graph(schema_dir=_schema_dir)
+    return _compiled_graph
+
+
+async def rag_query(
+    query: str,
+    schema_dir: str | Path | None = None,
+) -> RAGResult:
+    """
+    Run a full RAG pipeline for *query*.
+
+    Parameters
+    ----------
+    query:      The user's natural language question.
+    schema_dir: Directory containing ``_metadata_schema.json``.
+                If None, uses the directory set by :func:`configure` (default: cwd).
+
+    Returns
+    -------
+    RAGResult with answer, sources, confidence, and iterations_used.
+    """
+    if schema_dir is not None:
+        graph = build_graph(schema_dir=schema_dir)
+    else:
+        graph = _get_graph()
+
+    initial_state = {
+        "query": query,
+        "query_analysis": None,
+        "retrieved_chunks": [],
+        "reranked_chunks": [],
+        "judge_result": None,
+        "answer": "",
+        "iteration": 0,
+        "sources": [],
+        "doc_context": {},
+    }
+
+    try:
+        final_state = await graph.ainvoke(initial_state)
+    except Exception as exc:
+        logger.error("RAG pipeline failed: %s", exc, exc_info=True)
+        return RAGResult(
+            answer=f"An error occurred while processing your query: {exc}",
+            sources=[],
+            confidence=0.0,
+            iterations_used=0,
+        )
+
+    sources: list[Source] = final_state.get("sources", [])
+    reranked = final_state.get("reranked_chunks", [])
+    iterations = final_state.get("iteration", 1)
+
+    # Derive a simple confidence score from top chunk scores
+    if reranked:
+        top_score = reranked[0].score
+        # Jina scores are 0-1; hybrid scores can vary — clamp to [0, 1].
+        confidence = round(min(1.0, max(0.0, float(top_score))), 3)
+    else:
+        confidence = 0.0
+
+    return RAGResult(
+        answer=final_state.get("answer", ""),
+        sources=sources,
+        confidence=confidence,
+        iterations_used=iterations,
+    )
+
+
+def as_tool():
+    """
+    Wrap rag_query as a LangChain Tool for use in agent frameworks.
+
+    Requires langchain-core to be installed (already a dependency).
+    """
+    import asyncio
+
+    from langchain_core.tools import Tool
+
+    def _sync_query(query: str) -> str:
+        result = asyncio.get_event_loop().run_until_complete(rag_query(query))
+        source_lines = "\n".join(
+            f"  - [{s.doc_id}] {s.section_path}" for s in result.sources
+        )
+        return f"{result.answer}\n\nSources:\n{source_lines}"
+
+    return Tool(
+        name="knowledge_search",
+        func=_sync_query,
+        description=(
+            "Search the knowledge base to answer questions. "
+            "Input should be a clear, specific question in natural language."
+        ),
+    )
