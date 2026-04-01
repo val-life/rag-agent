@@ -2,7 +2,8 @@ import os
 from functools import lru_cache
 
 from dotenv import load_dotenv
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_openrouter import ChatOpenRouter
+from langchain_openai import OpenAIEmbeddings
 
 load_dotenv()
 
@@ -15,27 +16,23 @@ def _require(key: str) -> str:
 
 
 @lru_cache(maxsize=1)
-def get_llm() -> ChatOpenAI:
-    """LLM via OpenRouter (grok-4.1-fast)."""
-    return ChatOpenAI(
+def get_llm() -> ChatOpenRouter:
+    return ChatOpenRouter(
         api_key=_require("OPEN_ROUTER_API_KEY"),
-        base_url="https://openrouter.ai/api/v1",
         model="x-ai/grok-4.1-fast",
         temperature=0.3,
         streaming=False,
-        default_headers={"HTTP-Referer": "https://github.com/rag-agent"},
-        model_kwargs={"extra_body": {"reasoning": {"enabled": False}}},
+        reasoning={"enabled": False},
     )
 
 
 @lru_cache(maxsize=1)
 def get_embeddings() -> OpenAIEmbeddings:
-    """text-embedding-3-small via OpenRouter."""
     return OpenAIEmbeddings(
         api_key=_require("OPEN_ROUTER_API_KEY"),
         base_url="https://openrouter.ai/api/v1",
-        model="openai/text-embedding-3-small",
-        dimensions=1536,
+        model="perplexity/pplx-embed-v1-4b",
+        dimensions=2560,
     )
 
 
@@ -70,4 +67,4 @@ CHUNK_OVERLAP_TOKENS = 50
 MIN_SECTION_TOKENS_FOR_SUMMARY = 100
 
 # Embedding dimension
-EMBEDDING_DIM = 1536
+EMBEDDING_DIM = 2560
