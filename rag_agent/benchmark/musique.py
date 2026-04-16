@@ -153,6 +153,16 @@ def _doc_hit_and_recall(
     return hit, recall
 
 
+def _all_support_docs_retrieved(
+    observed_doc_ids: Iterable[str],
+    supporting_doc_ids: frozenset[str],
+) -> float:
+    if not supporting_doc_ids:
+        return 0.0
+    observed = set(observed_doc_ids)
+    return float(set(supporting_doc_ids).issubset(observed))
+
+
 def _write_markdown_doc(file_path: Path, title: str, text: str) -> None:
     content = f"# {title}\n\n## Paragraph\n\n{text.strip()}\n"
     file_path.write_text(content, encoding="utf-8")
@@ -488,8 +498,10 @@ async def _run_retrieval_queries(
                     "reranked_doc_ids": [],
                     "retrieved_doc_hit": 0.0,
                     "retrieved_doc_recall": 0.0,
+                    "all_support_docs_retrieved": 0.0,
                     "reranked_doc_hit": 0.0,
                     "reranked_doc_recall": 0.0,
+                    "all_support_docs_after_rerank": 0.0,
                     "latency_seconds": round(latency, 4),
                     "error": str(exc),
                 }
@@ -500,7 +512,15 @@ async def _run_retrieval_queries(
             retrieved_doc_ids,
             example.supporting_doc_ids,
         )
+        retrieved_all_support = _all_support_docs_retrieved(
+            retrieved_doc_ids,
+            example.supporting_doc_ids,
+        )
         reranked_hit, reranked_recall = _doc_hit_and_recall(
+            reranked_doc_ids,
+            example.supporting_doc_ids,
+        )
+        reranked_all_support = _all_support_docs_retrieved(
             reranked_doc_ids,
             example.supporting_doc_ids,
         )
@@ -532,8 +552,10 @@ async def _run_retrieval_queries(
             "reranked_doc_ids": reranked_doc_ids,
             "retrieved_doc_hit": retrieved_hit,
             "retrieved_doc_recall": retrieved_recall,
+            "all_support_docs_retrieved": retrieved_all_support,
             "reranked_doc_hit": reranked_hit,
             "reranked_doc_recall": reranked_recall,
+            "all_support_docs_after_rerank": reranked_all_support,
             "latency_seconds": round(latency, 4),
             "error": None,
         }
@@ -644,8 +666,10 @@ def _summarize_retrieval_results(
         "metrics": {
             "retrieved_doc_hit": round(statistics.mean(float(row["retrieved_doc_hit"]) for row in results), 4),
             "retrieved_doc_recall": round(statistics.mean(float(row["retrieved_doc_recall"]) for row in results), 4),
+            "all_support_docs_retrieved": round(statistics.mean(float(row["all_support_docs_retrieved"]) for row in results), 4),
             "reranked_doc_hit": round(statistics.mean(float(row["reranked_doc_hit"]) for row in results), 4),
             "reranked_doc_recall": round(statistics.mean(float(row["reranked_doc_recall"]) for row in results), 4),
+            "all_support_docs_after_rerank": round(statistics.mean(float(row["all_support_docs_after_rerank"]) for row in results), 4),
             "avg_sub_queries": round(statistics.mean(sub_query_counts), 4),
             "max_sub_queries": max(sub_query_counts, default=0),
             "avg_retrieved_doc_count": round(statistics.mean(float(row["retrieved_doc_count"]) for row in results), 4),

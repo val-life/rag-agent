@@ -12,11 +12,15 @@ existing hybrid-search score (no reranking).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+from threading import Lock
 
 import httpx
 
-from rag_agent.config import RERANKER_TOP_N, get_jina_api_key
+from rag_agent.cache import LRUCache, normalize_cache_text
+from rag_agent.config import RERANKER_TOP_N, RERANK_CACHE_SIZE, get_jina_api_key
 from rag_agent.models import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -25,6 +29,39 @@ _JINA_ENDPOINT = "https://api.jina.ai/v1/rerank"
 _MODEL = "jina-reranker-v3"
 _MAX_RETRIES = 3
 _BASE_DELAY = 1.0  # seconds
+_RERANK_CACHE = LRUCache[list[tuple[int, float]]](RERANK_CACHE_SIZE)
+_RERANK_CLIENT: httpx.AsyncClient | None = None
+_RERANK_CLIENT_LOCK = Lock()
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _RERANK_CLIENT
+    if _RERANK_CLIENT is None:
+        with _RERANK_CLIENT_LOCK:
+            if _RERANK_CLIENT is None:
+                _RERANK_CLIENT = httpx.AsyncClient(timeout=30.0)
+    return _RERANK_CLIENT
+
+
+def _cache_key(query: str, documents: list[str], top_n: int) -> str:
+    payload = {
+        "query": normalize_cache_text(query).lower(),
+        "documents": [normalize_cache_text(document) for document in documents],
+        "top_n": top_n,
+    }
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _apply_cached_results(
+    unique_chunks: list[RetrievedChunk],
+    cached: list[tuple[int, float]],
+) -> list[RetrievedChunk]:
+    reranked: list[RetrievedChunk] = []
+    for idx, score in cached:
+        if idx >= len(unique_chunks):
+            continue
+        reranked.append(unique_chunks[idx].model_copy(update={"score": score}))
+    return reranked
 
 
 async def rerank(
@@ -49,11 +86,17 @@ async def rerank(
     unique_chunks = list(seen_texts.values())
 
     documents = [c.text for c in unique_chunks]
+    effective_top_n = min(top_n, len(documents))
+    cache_key = _cache_key(query, documents, effective_top_n)
+    cached = _RERANK_CACHE.get(cache_key)
+    if cached is not None:
+        return _apply_cached_results(unique_chunks, cached)
+
     payload = {
         "model": _MODEL,
         "query": query,
         "documents": documents,
-        "top_n": min(top_n, len(documents)),
+        "top_n": effective_top_n,
         "return_documents": False,
     }
     headers = {
@@ -63,16 +106,18 @@ async def rerank(
 
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(_JINA_ENDPOINT, json=payload, headers=headers)
+            response = await _get_client().post(_JINA_ENDPOINT, json=payload, headers=headers)
 
             if response.status_code == 200:
                 data = response.json()
                 results = data.get("results", [])
+                cache_value = [
+                    (item["index"], item["relevance_score"])
+                    for item in results
+                ]
+                _RERANK_CACHE.set(cache_key, cache_value)
                 reranked: list[RetrievedChunk] = []
-                for item in results:
-                    idx = item["index"]
-                    score = item["relevance_score"]
+                for idx, score in cache_value:
                     chunk = unique_chunks[idx].model_copy(update={"score": score})
                     reranked.append(chunk)
                 logger.info(

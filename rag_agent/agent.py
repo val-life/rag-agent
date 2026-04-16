@@ -79,8 +79,11 @@ def configure(schema_dir: str | Path = ".") -> None:
     If not called, defaults are used on first ``rag_query`` call.
     """
     global _compiled_graph, _schema_dir
+    from rag_agent.retrieval.searcher import warm_retrieval_resources
+
     _schema_dir = Path(schema_dir)
     _compiled_graph = build_graph(schema_dir=_schema_dir)
+    warm_retrieval_resources()
     logger.info("RAG agent configured with schema_dir=%s", _schema_dir)
 
 
