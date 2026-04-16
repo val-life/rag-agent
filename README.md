@@ -10,7 +10,7 @@ Milvus/Zilliz Cloud, and OpenRouter. Designed to be reusable across projects.
 - **Dual-path hybrid retrieval**: Path A (TOC → expand to chunks) + Path B (direct dense+BM25 search) run in parallel to prevent cascade failures
 - **Jina v3 reranker**: Cross-encoder rescoring with exponential backoff and fallback
 - **LLM-as-judge**: Evaluates retrieval completeness; loops back for more context when needed (max 2 iterations)
-- **All via OpenRouter**: Single API key for both LLM (grok-4.1-fast) and embeddings (text-embedding-3-small)
+- **All via OpenRouter**: Single API key for both LLM (grok-4.1-fast) and embeddings (perplexity/pplx-embed-v1-4b)
 
 ## Architecture
 
@@ -22,8 +22,8 @@ QueryAnalyzer (LangGraph node)
     │  decompose into SubQuery list + metadata filters
     ▼
 Retriever (dual-path)
-    ├─ Path A: search toc_index (L1 sections) → expand to chunk_index by section_path
-    └─ Path B: direct hybrid search on chunk_index
+    ├─ Path A: search toc_index_v2 (L1 sections) → expand to chunk_index_v2 by section_path
+    └─ Path B: direct hybrid search on chunk_index_v2
     │  merge + deduplicate
     ▼
 Reranker (Jina v3)
@@ -40,8 +40,8 @@ RAGResult (answer + sources + confidence)
 ```
 
 Two Milvus collections:
-- `toc_index` – L0 doc summaries + L1 section summaries with hybrid BM25+dense vectors
-- `chunk_index` – L2 raw chunks with hybrid BM25+dense vectors
+- `toc_index_v2` – L0 doc summaries + L1 section summaries with Milvus BM25 + dense vectors
+- `chunk_index_v2` – L2 raw chunks with Milvus BM25 + dense vectors
 
 ## Quick Start
 
@@ -70,6 +70,19 @@ import asyncio
 from rag_agent.ingestion.indexer import ingest_directory
 
 asyncio.run(ingest_directory("path/to/your/docs", schema_dir="."))
+```
+
+If you want to rebuild the entire Milvus knowledge base from scratch, use the
+repo-level script:
+
+```bash
+python rebuild_knowledge_base.py --doc-dir path/to/your/docs --schema-dir .
+```
+
+For a safe smoke test without dropping the current collections first:
+
+```bash
+python rebuild_knowledge_base.py --doc-dir path/to/your/docs --schema-dir . --limit 3 --skip-clean
 ```
 
 ### 4. Query
@@ -143,6 +156,30 @@ python tests/test_e2e.py
 AUTO_INGEST=1 python tests/test_e2e.py
 ```
 
+## Benchmarks
+
+MuSiQue-Answerable can be run through the live RAG stack with isolated Milvus
+collections so it does not overwrite your main knowledge base.
+
+```bash
+# Default mode is retrieval-only: query analysis + retrieval + rerank.
+python -m rag_agent.benchmark.musique --split dev --limit 10 --parallelism 4
+
+# Optional: run the full end-to-end answer-generation benchmark.
+python -m rag_agent.benchmark.musique --mode full --split dev --limit 10 --parallelism 4
+
+# Only build and ingest the benchmark corpus.
+python -m rag_agent.benchmark.musique --split dev --limit 10 --prepare-corpus-only
+
+# Reuse an already ingested benchmark corpus without re-ingesting it.
+python -m rag_agent.benchmark.musique --split dev --limit 10 --parallelism 4 --skip-ingest
+```
+
+Outputs are written under `benchmarks/musique/runs/<run>/`:
+
+- `summary.json` – aggregate retrieval, latency, and error metrics
+- `predictions.jsonl` – per-question retrieval stats including supporting-doc hit/recall and sub-query counts
+
 ## Key Configuration
 
 All tuneable constants live in `rag_agent/config.py`:
@@ -158,15 +195,15 @@ All tuneable constants live in `rag_agent/config.py`:
 | `CONTEXT_TOKEN_BUDGET` | 8000 | Max tokens in the generation context |
 | `HYBRID_SPARSE_WEIGHT` | 0.7 | BM25 weight in WeightedRanker |
 | `HYBRID_DENSE_WEIGHT` | 1.0 | Dense embedding weight in WeightedRanker |
-| `EMBEDDING_DIM` | 1536 | Embedding dimensions (text-embedding-3-small) |
+| `EMBEDDING_DIM` | 2560 | Embedding dimensions (perplexity/pplx-embed-v1-4b) |
 
 ## Design Notes
 
 ### Why dual-path retrieval?
 Hierarchical (TOC-expand) retrieval is great for structured docs but fails when the answer spans sections or the TOC isn't indexed yet. Direct chunk search is robust but lacks structural context. Running both in parallel then merging gives resilience without sacrificing recall.
 
-### Why client-side BM25?
-`pymilvus.model.sparse.BM25EmbeddingFunction` builds BM25 locally and stores embeddings as `SPARSE_FLOAT_VECTOR`. This avoids Milvus server-side BM25 setup complexity while retaining full hybrid search capability.
+### Why server-side BM25?
+Milvus now generates BM25 sparse vectors server-side through schema `FunctionType.BM25` definitions. That keeps indexing and querying consistent across the entire corpus, allows raw text sparse queries at search time, and avoids the corpus drift problems of per-document client-side BM25 fitting.
 
 ### Why schema-agnostic metadata?
 Different document corpora have different attributes (software docs vs. research papers vs. API docs). The two-phase metadata pipeline discovers the schema from a sample of documents, caches it, then extracts structured values for each document. No schema changes are needed when switching corpora.

@@ -76,30 +76,23 @@ def _hybrid_search(
     output_fields: list[str],
 ) -> list[dict]:
     """
-    Run hybrid (dense + sparse BM25) search on *col*.
+    Run sparse+dense hybrid search on *col*.
 
     Returns list of hit dicts with output_fields + 'distance'.
     """
-    dense_params = {"metric_type": "IP", "params": {}}
-    if extra_expr:
-        dense_params["expr"] = extra_expr
-
-    sparse_params = {"metric_type": "IP", "params": {}}
-    if extra_expr:
-        sparse_params["expr"] = extra_expr
-
     dense_req = AnnSearchRequest(
         data=[dense_vector],
         anns_field="dense_vector",
-        param=dense_params,
+        param={"metric_type": "IP", "params": {}},
         limit=top_k,
+        expr=extra_expr,
     )
-    # For sparse, pass the raw query text — Milvus BM25 built-in handles encoding.
     sparse_req = AnnSearchRequest(
         data=[query_text],
         anns_field="sparse_vector",
-        param=sparse_params,
+        param={},
         limit=top_k,
+        expr=extra_expr,
     )
 
     ranker = WeightedRanker(HYBRID_SPARSE_WEIGHT, HYBRID_DENSE_WEIGHT)

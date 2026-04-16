@@ -1,9 +1,10 @@
 import os
 from functools import lru_cache
+from typing import Any
 
+import httpx
 from dotenv import load_dotenv
 from langchain_openrouter import ChatOpenRouter
-from langchain_openai import OpenAIEmbeddings
 
 load_dotenv()
 
@@ -26,11 +27,63 @@ def get_llm() -> ChatOpenRouter:
     )
 
 
+class OpenRouterEmbeddingsClient:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        dimensions: int,
+        base_url: str = "https://openrouter.ai/api/v1",
+        timeout: float = 60.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.dimensions = dimensions
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    async def _embed(self, inputs: list[str]) -> list[list[float]]:
+        if not inputs:
+            return []
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": inputs,
+            "dimensions": self.dimensions,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            response = await client.post(
+                f"{self.base_url}/embeddings",
+                json=payload,
+                headers=self._headers(),
+            )
+        response.raise_for_status()
+        body = response.json()
+        data = body.get("data") or []
+        embeddings = [item.get("embedding") for item in data]
+
+        if len(embeddings) != len(inputs) or any(not embedding for embedding in embeddings):
+            raise ValueError("No embedding data received")
+
+        return embeddings
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._embed(texts)
+
+    async def aembed_query(self, text: str) -> list[float]:
+        return (await self._embed([text]))[0]
+
+
 @lru_cache(maxsize=1)
-def get_embeddings() -> OpenAIEmbeddings:
-    return OpenAIEmbeddings(
+def get_embeddings() -> OpenRouterEmbeddingsClient:
+    return OpenRouterEmbeddingsClient(
         api_key=_require("OPEN_ROUTER_API_KEY"),
-        base_url="https://openrouter.ai/api/v1",
         model="perplexity/pplx-embed-v1-4b",
         dimensions=2560,
     )
@@ -49,8 +102,9 @@ def get_jina_api_key() -> str:
 
 
 # Collection names
-TOC_COLLECTION = "toc_index"
-CHUNK_COLLECTION = "chunk_index"
+# v2 uses Milvus server-side BM25 functions for correct sparse+dense hybrid search.
+TOC_COLLECTION = os.getenv("RAG_TOC_COLLECTION", "toc_index_v2")
+CHUNK_COLLECTION = os.getenv("RAG_CHUNK_COLLECTION", "chunk_index_v2")
 
 # Retrieval settings
 HYBRID_DENSE_WEIGHT = 1.0

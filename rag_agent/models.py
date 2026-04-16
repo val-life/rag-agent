@@ -83,6 +83,7 @@ class RAGResult(BaseModel):
     sources: list[Source]
     confidence: float = Field(ge=0.0, le=1.0)
     iterations_used: int
+    error: str | None = None
 
 
 # ---------------------------------------------------------------------------

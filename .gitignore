@@ -53,3 +53,6 @@ logs/
 *.faiss
 *.index
 chroma_db/
+
+
+benchmarks/

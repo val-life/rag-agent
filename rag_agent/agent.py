@@ -18,7 +18,15 @@ Usage (as a LangChain Tool):
 from __future__ import annotations
 
 import logging
+import warnings
 from pathlib import Path
+from typing import Any
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"Core Pydantic V1 functionality isn't compatible with Python 3\.14 or greater\.",
+    category=UserWarning,
+)
 
 from rag_agent.graph import build_graph
 from rag_agent.models import RAGResult, Source
@@ -27,6 +35,42 @@ logger = logging.getLogger(__name__)
 
 _compiled_graph = None
 _schema_dir: Path = Path(".")
+
+
+def _build_initial_state(
+    query: str,
+) -> dict[str, Any]:
+    return {
+        "query": query,
+        "query_analysis": None,
+        "retrieved_chunks": [],
+        "reranked_chunks": [],
+        "judge_result": None,
+        "answer": "",
+        "iteration": 0,
+        "sources": [],
+        "doc_context": {},
+    }
+
+
+async def _invoke_graph(
+    query: str,
+    schema_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    if schema_dir is not None:
+        graph = build_graph(schema_dir=schema_dir)
+    else:
+        graph = _get_graph()
+
+    initial_state = _build_initial_state(query=query)
+    return await graph.ainvoke(initial_state)
+
+
+def _confidence_from_reranked(reranked: list[Any]) -> float:
+    if reranked:
+        top_score = reranked[0].score
+        return round(min(1.0, max(0.0, float(top_score))), 3)
+    return 0.0
 
 
 def configure(schema_dir: str | Path = ".") -> None:
@@ -64,25 +108,8 @@ async def rag_query(
     -------
     RAGResult with answer, sources, confidence, and iterations_used.
     """
-    if schema_dir is not None:
-        graph = build_graph(schema_dir=schema_dir)
-    else:
-        graph = _get_graph()
-
-    initial_state = {
-        "query": query,
-        "query_analysis": None,
-        "retrieved_chunks": [],
-        "reranked_chunks": [],
-        "judge_result": None,
-        "answer": "",
-        "iteration": 0,
-        "sources": [],
-        "doc_context": {},
-    }
-
     try:
-        final_state = await graph.ainvoke(initial_state)
+        final_state = await _invoke_graph(query=query, schema_dir=schema_dir)
     except Exception as exc:
         logger.error("RAG pipeline failed: %s", exc, exc_info=True)
         return RAGResult(
@@ -90,25 +117,19 @@ async def rag_query(
             sources=[],
             confidence=0.0,
             iterations_used=0,
+            error=str(exc),
         )
 
     sources: list[Source] = final_state.get("sources", [])
     reranked = final_state.get("reranked_chunks", [])
     iterations = final_state.get("iteration", 1)
 
-    # Derive a simple confidence score from top chunk scores
-    if reranked:
-        top_score = reranked[0].score
-        # Jina scores are 0-1; hybrid scores can vary — clamp to [0, 1].
-        confidence = round(min(1.0, max(0.0, float(top_score))), 3)
-    else:
-        confidence = 0.0
-
     return RAGResult(
         answer=final_state.get("answer", ""),
         sources=sources,
-        confidence=confidence,
+        confidence=_confidence_from_reranked(reranked),
         iterations_used=iterations,
+        error=None,
     )
 
 
